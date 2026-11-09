@@ -12,7 +12,8 @@ catalogue). The catalogue, its allowlists and the pinned GitHub host keys are in
 | `df`, `free`, `uptime` | `df -h`, `free -m`, `uptime` |
 | `systemctl_user_status {unit}`, `journalctl_tail {unit, lines<=300}` | `systemctl [--user] status`, `journalctl [--user] -u … -n … --no-pager` |
 | `compose_up {stack, service}` | `docker compose -p <stack> --project-directory … -f … up -d --no-deps --no-build <service>` (app services of personalos, kb, nexus-process-pilot, observability, litellm, langfuse; never a database) |
-| `restart {container}` | `docker restart <container>` (allowlist; no databases) |
+| `restart {container}` | `docker restart <container>` (allowlist, e.g. `dataui-worker-1` (T-1582); no databases) |
+| `prune_images` (no parameters) | frees disk, in this order: `docker system df` → `docker image prune -f` (dangling images only) → `docker builder prune -f --filter until=168h` (build cache older than 7 days) → `docker system df`. Never `-a`, volumes, networks or containers; stops at the first failing step, all within 420 s; each step's output cut to its last 1500 characters so the closing `docker system df` always shows (T-1946) |
 | `backup_run` | `systemd-run --user --unit=pos-runbook-backup --collect --no-block ops/backup/backup.sh` (the nightly job; it has a lock) |
 | `towerdog_stop`, `towerdog_start` | `docker stop/start nexus-process-pilot-towerdog-1` |
 | `refresh_known_hosts {deployer}` | writes GitHub's pinned host keys into `personalos` (`data/deployer-ssh/known_hosts`) or `kniha` (`/opt/server/kniha-deployer/known_hosts`); old file kept as `.bak`; never `ssh-keyscan` |
