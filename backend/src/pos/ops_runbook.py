@@ -171,6 +171,15 @@ SCAN_LIMIT = 2000
 SCAN_SECONDS = 150
 # Caddy container -> its Caddyfile on the host (kb: ./deploy/Caddyfile of the kb stack, mounted read-only).
 CADDY_SCAN = {**CADDY, "kb-caddy-1": "/opt/server/knowlage/deploy/Caddyfile"}
+# prune_images (T-1946): fixed steps, no parameter. Only dangling images and build cache older than
+# 7 days: never -a, never volumes, networks or containers (a full disk took the databases down, T-1565).
+PRUNE_STEPS = (
+    ("docker", "system", "df"),
+    ("docker", "image", "prune", "-f"),
+    ("docker", "builder", "prune", "-f", "--filter", "until=168h"),
+    ("docker", "system", "df"),
+)
+PRUNE_SECONDS = 420
 
 # A parameter: (type, allowed or (lo, hi), default; None = required).
 ACTIONS = {
@@ -198,6 +207,10 @@ ACTIONS = {
     "backup_run": {"kind": "write", "params": {},
                    "doc": "start the nightly backup now (ops/backup/backup.sh as user unit pos-runbook-backup; "
                           "it has a lock); watch it with journalctl_tail pos-runbook-backup.service"},
+    "prune_images": {"kind": "write", "params": {},
+                     "doc": "free disk: " + " -> ".join(" ".join(s) for s in PRUNE_STEPS) + " (dangling images and "
+                            "build cache older than 7 days only; never -a, volumes or containers; stops at the "
+                            "first failure)"},
     "towerdog_stop": {"kind": "write", "params": {}, "doc": f"docker stop {TOWERDOG}"},
     "towerdog_start": {"kind": "write", "params": {}, "doc": f"docker start {TOWERDOG}"},
     "refresh_known_hosts": {"kind": "write", "params": {"deployer": ("choice", frozenset(DEPLOYERS), None)},
@@ -336,6 +349,8 @@ def plan(action: str, p: dict) -> dict:
     if action == "backup_run":
         return {"argv": ["systemd-run", "--user", f"--unit={BACKUP_UNIT}", "--collect", "--no-block",
                          BACKUP_SCRIPT], "timeout": 30}
+    if action == "prune_images":  # the executor runs the steps one after another, all within the timeout
+        return {"steps": [list(s) for s in PRUNE_STEPS], "timeout": PRUNE_SECONDS}
     if action == "towerdog_stop":
         return {"argv": ["docker", "stop", TOWERDOG], "timeout": 60}
     if action == "towerdog_start":

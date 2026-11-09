@@ -43,6 +43,7 @@ PROGRAMS = {"docker", "df", "free", "uptime", "systemctl", "journalctl", "system
 REQUEST_KEYS = {"v", "action", "params", "reason", "request_id"}
 MAX_REQUEST = 16_384
 MAX_OUTPUT = 65_536
+STEP_OUTPUT = 1500  # per step of a sequence: 4 steps stay under the API's 8k cut
 ENV_KEYS = ("HOME", "USER", "LOGNAME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 _write_lock = threading.Lock()
 
@@ -117,6 +118,24 @@ def caddy_remove_site(job: dict, runner, timeout: float, stamp: str | None = Non
     return 0, f"removed the block {job['site']!r} (old file kept as {backup.name}), validated, reloaded:\n{diff}"
 
 
+def run_steps(steps: list[list[str]], runner, timeout: float) -> tuple[int, str]:
+    """The catalogue's fixed steps in order, all within one timeout; stops at the first failure. Each step's
+    output is cut to its last STEP_OUTPUT characters, so the last step (docker system df) is always shown."""
+    deadline = time.monotonic() + timeout
+    parts, code = [], 0
+    for argv in steps:
+        left = deadline - time.monotonic()
+        if left < 1:
+            return 124, "".join(parts) + f"[timed out after {timeout:.0f} s; not run: {' '.join(argv)}]\n"
+        code, out = runner(argv, left)
+        if len(out) > STEP_OUTPUT:
+            out = f"[{len(out) - STEP_OUTPUT} characters cut]\n" + out[-STEP_OUTPUT:]
+        parts.append(f"$ {' '.join(argv)}\n{out}" + ("" if out.endswith("\n") else "\n"))
+        if code != 0:
+            break
+    return code, "".join(parts)
+
+
 def handle(request, runner=subprocess_runner, known_hosts_writer=write_known_hosts) -> dict:
     """Validate one request again and run it. Never raises."""
     started = time.monotonic()
@@ -152,6 +171,13 @@ def handle(request, runner=subprocess_runner, known_hosts_writer=write_known_hos
                 code, out = caddy_remove_site(job, runner, plan["timeout"])
         elif "secret_files_scan" in plan:  # the catalogue's fixed roots and Caddyfiles; lstat only, no file opened
             code, out = 0, catalogue.secret_files_scan()
+        elif "steps" in plan:  # a fixed sequence of the catalogue (prune_images)
+            steps = plan["steps"]
+            if not steps or any(not argv or argv[0] not in PROGRAMS or any(
+                    not isinstance(a, str) or "\x00" in a for a in argv) for argv in steps):
+                raise Refused("not an allowed program")
+            with _write_lock:
+                code, out = run_steps(steps, runner, plan["timeout"])
         else:
             argv = plan.get("argv")  # none for an action run inside the API
             if not argv or argv[0] not in PROGRAMS or any(not isinstance(a, str) or "\x00" in a for a in argv):

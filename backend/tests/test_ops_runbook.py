@@ -142,8 +142,59 @@ def test_validated_actions_build_argv_lists_without_a_shell():
         if name == "caddy_remove_site":
             sample["site"] = "example.cz"
         pl = ops_runbook.plan(name, ops_runbook.validate(name, sample))
-        argvs = [pl[name][k] for k in ("validate", "reload")] if name == "caddy_remove_site" else [pl.get("argv") or []]
+        argvs = [pl[name][k] for k in ("validate", "reload")] if name == "caddy_remove_site" else (
+            pl.get("steps") or [pl.get("argv") or []])
         assert "known_hosts" in pl or "api" in pl or all(isinstance(a, str) for v in argvs for a in v)
+
+
+def test_prune_images_is_fixed_and_frees_only_dangling_images_and_old_build_cache():
+    # T-1946: the disk of svr03 filled up and took the databases down; a fixed action, no shell (T-1565).
+    assert ops_runbook.ACTIONS["prune_images"]["params"] == {} and ops_runbook.ACTIONS["prune_images"]["kind"] == "write"
+    assert ops_runbook.plan("prune_images", ops_runbook.validate("prune_images", None))["steps"] == [
+        ["docker", "system", "df"],
+        ["docker", "image", "prune", "-f"],
+        ["docker", "builder", "prune", "-f", "--filter", "until=168h"],
+        ["docker", "system", "df"]]
+    for params in ({"commands": "docker system prune -a --volumes"}, {"all": True}, {"filter": "until=1h"}):
+        with pytest.raises(ops_runbook.Invalid, match="takes no parameter"):
+            ops_runbook.validate("prune_images", params)
+    args = [a for s in ops_runbook.PRUNE_STEPS for a in s]
+    assert not {"-a", "--all", "--volumes", "volume", "container", "network"} & set(args)
+
+
+def test_the_executor_runs_the_prune_steps_in_order_and_stops_at_a_failure(executor):
+    ran = []
+
+    def runner(argv, timeout):
+        ran.append(argv)
+        if argv[1] == "image":
+            return 0, "Deleted Images:\n" + ("deleted: sha256:" + "a" * 64 + "\n") * 200 + "Total reclaimed space: 3.2GB\n"
+        return 0, "TYPE  TOTAL  SIZE  RECLAIMABLE\nImages  40  25GB  9GB (36%)\n"
+
+    req = {"v": 1, "action": "prune_images", "params": {}, "reason": "disk 85 %"}
+    out = executor.handle(req, runner=runner)
+    assert out["ok"] and ran == [list(s) for s in ops_runbook.PRUNE_STEPS]
+    text = out["output"]
+    assert text.count("$ docker system df") == 2 and "Total reclaimed space: 3.2GB" in text
+    assert "characters cut" in text and len(text) < ops_runbook.MAX_OUTPUT  # the last df survives the API cut
+    assert text.rstrip().endswith("9GB (36%)")
+
+    def failing(argv, timeout):
+        ran.append(argv)
+        return (1, "docker daemon down") if argv[1] == "image" else (0, "ok")
+
+    ran.clear()
+    out = executor.handle(req, runner=failing)
+    assert not out["ok"] and out["exit_code"] == 1 and len(ran) == 2 and "docker daemon down" in out["output"]
+    for bad in ({**req, "params": {"commands": "rm -rf /"}}, {**req, "argv": ["docker", "system", "prune", "-a"]}):
+        assert executor.handle(bad, runner=lambda *a: pytest.fail("must not run"))["error"].startswith("refused")
+
+
+def test_the_executor_refuses_a_step_outside_its_programs(executor, monkeypatch):
+    monkeypatch.setattr(ops_runbook, "PRUNE_STEPS", (("docker", "system", "df"), ("sh", "-c", "reboot")))
+    out = executor.handle({"v": 1, "action": "prune_images", "params": {}, "reason": "x"},
+                          runner=lambda *a: pytest.fail("nothing runs"))
+    assert not out["ok"] and out["error"] == "refused: not an allowed program"
 
 
 def test_the_sre_can_read_and_restart_the_dataui_worker():
